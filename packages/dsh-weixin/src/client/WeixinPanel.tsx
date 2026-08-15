@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { WeixinApi } from './api.ts'
 import type { PanelController } from './state.ts'
+import { getCurrentSessionId, getSessionList, subscribeCurrentSession, subscribeSessionList } from './state.ts'
 import type { WeixinStatusPayload } from '../protocol.ts'
 import { tt } from './helpers.ts'
 import css from './panel.module.css'
@@ -19,15 +20,24 @@ const STATE_LABEL: Record<string, 'status.disconnected' | 'status.connecting' | 
   error: 'status.error',
 }
 
-/** The WeChat connection panel: status + connect/disconnect controls. */
+/** The WeChat connection panel: status + connect/disconnect + session binding. */
 export function WeixinPanel({ controller, api }: WeixinPanelProps) {
   const [status, setStatus] = useState<WeixinStatusPayload | undefined>(undefined)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | undefined>(undefined)
+  const [sessions, setSessions] = useState(getSessionList())
+  const [currentSession, setCurrentSession] = useState(getCurrentSessionId())
+  const [binding, setBinding] = useState<string | undefined>(undefined)
+  const [bindingBusy, setBindingBusy] = useState(false)
+
+  useEffect(() => subscribeSessionList(() => setSessions(getSessionList())), [])
+  useEffect(() => subscribeCurrentSession(() => setCurrentSession(getCurrentSessionId())), [])
 
   const refresh = useCallback(async () => {
     try {
-      setStatus(await api.status())
+      const [statusPayload, bindingId] = await Promise.all([api.status(), api.binding()])
+      setStatus(statusPayload)
+      setBinding(bindingId)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     }
@@ -63,10 +73,25 @@ export function WeixinPanel({ controller, api }: WeixinPanelProps) {
     }
   }
 
+  const changeBinding = async (sessionId: string): Promise<void> => {
+    setBindingBusy(true)
+    setError(undefined)
+    try {
+      await api.setBinding(sessionId)
+      setBinding(sessionId)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBindingBusy(false)
+    }
+  }
+
   const state = status?.state ?? 'disconnected'
   const labelKey = STATE_LABEL[state] ?? 'status.disconnected'
   const connected = state === 'connected'
   const connecting = state === 'connecting'
+  const following = currentSession !== undefined && binding === currentSession
+  const currentTitle = sessions.find((session) => session.id === currentSession)?.title ?? currentSession
 
   return (
     <div className={css.panel}>
@@ -99,6 +124,33 @@ export function WeixinPanel({ controller, api }: WeixinPanelProps) {
           )}
           {(connected || connecting || state === 'error') && (
             <button type="button" className={css.button} disabled={busy} onClick={() => { void disconnect() }}>{tt('action.disconnect')}</button>
+          )}
+        </div>
+        <div className={css.binding}>
+          <div className={css.bindingHeader}>
+            <span className={css.bindingTitle}>{tt('binding.label')}</span>
+            <span className={css.bindingHint}>{tt('binding.hint')}</span>
+          </div>
+          {currentSession !== undefined && (
+            <div className={css.statusRow}>
+              <span className={css.statusLabel}>{tt('binding.current')}</span>
+              <span className={css.statusValue} data-following={following ? 'true' : undefined}>{currentTitle}</span>
+            </div>
+          )}
+          <select
+            className={css.bindingSelect}
+            value={binding ?? ''}
+            disabled={bindingBusy}
+            aria-label={tt('binding.label')}
+            onChange={(event) => { void changeBinding(event.target.value) }}
+          >
+            {binding === undefined && <option value="">{tt('binding.loading')}</option>}
+            {sessions.map((session) => (
+              <option key={session.id} value={session.id}>{session.title}</option>
+            ))}
+          </select>
+          {binding !== undefined && !sessions.some((session) => session.id === binding) && (
+            <div className={css.statusRow}><span className={css.statusError}>{tt('binding.missing', { session: binding })}</span></div>
           )}
         </div>
       </div>

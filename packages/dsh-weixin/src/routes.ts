@@ -79,8 +79,40 @@ export interface TaskDeps {
   saveTasks: (tasks: ScheduledTask[]) => void
 }
 
+/** The binding read/write surface. */
+export interface BindingDeps {
+  getBinding: () => string
+  setBinding: (sessionId: string) => void
+}
+
 /** Build the /api/dsh-weixin routes. */
-export function makeRoutes(engine: WeixinEngine, taskDeps: TaskDeps): WebRoute[] {
+export function makeRoutes(engine: WeixinEngine, taskDeps: TaskDeps, bindingDeps?: BindingDeps): WebRoute[] {
+  const bindingRoutes: WebRoute[] = bindingDeps === undefined ? [] : [
+    {
+      kind: 'exact',
+      path: WEIXIN_API.binding,
+      handler: async (req, res) => {
+        if (req.method === 'GET') {
+          if (!guard(req, res, 'GET')) return
+          writeJson(res, 200, { sessionId: bindingDeps.getBinding() })
+          return
+        }
+        if (req.method === 'POST') {
+          if (!guard(req, res, 'POST')) return
+          const body = await readJsonBody(req)
+          const sessionId = body?.sessionId
+          if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+            writeJson(res, 400, { error: 'invalid sessionId' })
+            return
+          }
+          bindingDeps.setBinding(sessionId.trim())
+          writeJson(res, 200, { ok: true, sessionId: sessionId.trim() })
+          return
+        }
+        writeJson(res, 405, { error: 'method not allowed: ' + (req.method ?? '') })
+      },
+    },
+  ]
   return [
     {
       kind: 'exact',
@@ -149,5 +181,6 @@ export function makeRoutes(engine: WeixinEngine, taskDeps: TaskDeps): WebRoute[]
         writeJson(res, 200, { status: engine.status() })
       },
     },
+    ...bindingRoutes,
   ]
 }

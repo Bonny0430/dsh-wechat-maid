@@ -1,9 +1,16 @@
 /**
  * WeixinBridge - implements the weixin-agent-sdk Agent interface by routing
- * every inbound WeChat message into one shared DSH agent session (created
- * lazily and kept alive for the process lifetime). The same session also
- * appears in the web session list, so WeChat and the web GUI share one agent
- * and one memory.
+ * every inbound WeChat message into the BOUND agent session (configurable via
+ * the binding store, default 'dsh-weixin'). The same session also appears in
+ * the web session list, so WeChat and the web GUI share one agent and one
+ * memory for the bound session.
+ *
+ * Session routing:
+ * - If the bound session already has a LIVE agent (the web is currently
+ *   showing it), that agent is reused directly - WeChat and the web literally
+ *   drive the same agent instance.
+ * - Otherwise a fresh agent is resumed (persisted session) or created for the
+ *   bound session id, and this bridge owns that handle.
  *
  * Agent creation composes the deployment's default preset (full tool set:
  * pwsh, web_search, read, write, ...), then installs the model selection on
@@ -19,16 +26,52 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type { Agent as WeixinAgent, ChatRequest, ChatResponse } from 'weixin-agent-sdk'
+import { DEFAULT_BOUND_SESSION } from './binding-store.ts'
+
+/**
+ * Inbound WeChat message envelope broadcast on `weixin/inbound` BEFORE the
+ * message is steered into the agent. A consumer (dsh-approval-wechat) that
+ * recognizes the message — e.g. an approval reply like 「允许」— settles the
+ * pending approval and sets `consumed = true`; the bridge then skips steering
+ * the message into the session and returns immediately. This closes the
+ * deadlock where the agent is mid-tool-call waiting for approval: steering
+ * only queues into the inbox (never reaching the session log until the agent
+ * picks it up), so a session-event listener could never see the reply.
+ */
+export interface WeixinInboundEnvelope {
+  text: string
+  /** Set to true by a consumer that handled this message (e.g. an approval reply). */
+  consumed: boolean
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'weixin/inbound'(envelope: WeixinInboundEnvelope): void
+  }
+}
 
 /** Live config the bridge reads lazily (survives settings edits without reconnecting). */
 export interface WeixinBridgeConfig {
   agentProvider?: string
   agentModel?: string
   replyTimeoutMs?: number
+  boundSessionId?: string
 }
 
-/** Stable id for the shared agent session (also shown in the web session list). */
-const WEIXIN_SESSION_ID = 'dsh-weixin'
+/**
+ * WeChat-originated user messages carry this source marker so the reply
+ * mirror can tell "the user typed in WeChat" apart from "the user typed in
+ * the web GUI" and avoid echoing a WeChat-initiated turn back to WeChat.
+ */
+export const WEIXIN_MESSAGE_VIA = 'weixin'
+export const WEIXIN_TASK_VIA = 'weixin-task'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'weixin-user': { kind: 'user'; via: 'weixin' }
+    'weixin-task': { kind: 'user'; via: 'weixin-task' }
+  }
+}
 
 /** Resolve the model selection: plugin config overrides the deployment default. */
 export function resolveModelSelection(config: WeixinBridgeConfig, defaults: ModelSelection): ModelSelection {
@@ -45,14 +88,7 @@ function textOf(content: readonly { type: string; text?: string }[]): string {
   return content.filter((block) => block.type === 'text').map((block) => block.text ?? '').join('')
 }
 
-/**
- * Walk the events after a baseline to summarize one turn's outcome.
- *
- * The authoritative failure signals are a turn-level error and a failed
- * weixin_send call (the notification the task is supposed to deliver). Text
- * heuristics are avoided: a successful reply can legitimately mention 失败 /
- * 没有 in passing.
- */
+/** Walk the events after a baseline to summarize one turn's outcome. */
 export function extractTurnOutcome(events: readonly SessionEvent[], baseline: number): { ok: boolean; summary: string } {
   let ok = true
   let summary = ''
@@ -101,18 +137,22 @@ export function extractLatestAssistantText(events: readonly SessionEvent[], base
   return ''
 }
 
-/** The inbound-message -> shared-agent bridge. */
+/** The inbound-message -> bound-agent bridge. */
 export class WeixinBridge implements WeixinAgent {
   private handle: AgentHandle | undefined
   private pending: Promise<DshAgent> | undefined
-  private taskChain: Promise<unknown> = Promise.resolve()
 
   constructor(
     private readonly ctx: Context,
     private readonly getConfig: () => WeixinBridgeConfig,
   ) {}
 
-  /** Resolve the workspace directory the shared session should live in. */
+  /** The session id WeChat currently routes into. */
+  boundSessionId(): string {
+    return this.getConfig().boundSessionId?.trim() || DEFAULT_BOUND_SESSION
+  }
+
+  /** Resolve the workspace directory the bound session should live in. */
   private resolveCwd(): string | undefined {
     try {
       const workspace = this.ctx.workspaceRegistry.list()[0]
@@ -123,8 +163,15 @@ export class WeixinBridge implements WeixinAgent {
     return process.cwd()
   }
 
-  /** Lazily create (once) and return the shared agent. */
+  /**
+   * Lazily create (once) and return the agent for the bound session.
+   * A live agent (the web currently shows the bound session) is reused
+   * directly; otherwise this bridge resumes/creates and owns the handle.
+   */
   private ensureAgent(): Promise<DshAgent> {
+    const boundId = SessionId(this.boundSessionId())
+    const live = this.ctx.agents.get(boundId)
+    if (live !== undefined) return Promise.resolve(live)
     if (this.handle !== undefined) return Promise.resolve(this.handle.agent)
     if (this.pending === undefined) {
       this.pending = (async () => {
@@ -154,13 +201,13 @@ export class WeixinBridge implements WeixinAgent {
         let handle: AgentHandle
         try {
           handle = await this.ctx.agents.resume({
-            resumeSessionId: SessionId(WEIXIN_SESSION_ID),
+            resumeSessionId: boundId,
             agentOptions,
             setup,
           })
         } catch {
           handle = await this.ctx.agents.create({
-            sessionId: SessionId(WEIXIN_SESSION_ID),
+            sessionId: boundId,
             meta: { cwd: this.resolveCwd(), agentPreset: preset.id },
             agentOptions,
             setup,
@@ -178,12 +225,34 @@ export class WeixinBridge implements WeixinAgent {
 
   /** Route one WeChat message through the agent and return its reply. */
   async chat(request: ChatRequest): Promise<ChatResponse> {
+    // Broadcast the raw inbound message BEFORE steering: an approval answerer
+    // (dsh-approval-wechat) can consume an approval reply (「允许」/「拒绝」) here
+    // even while the agent is mid-tool-call waiting for the approval. Steering
+    // alone cannot deliver it — steer() only queues into the agent inbox and
+    // the session log (and thus session-event listeners) never sees it until
+    // the agent picks it up, which is exactly what the approval is blocking on.
+    const envelope: WeixinInboundEnvelope = { text: request.text, consumed: false }
+    try {
+      this.ctx.emit('weixin/inbound', envelope)
+    } catch (error) {
+      console.error('[dsh-weixin] weixin/inbound dispatch failed:', error instanceof Error ? error.message : String(error))
+    }
+    if (envelope.consumed) {
+      // The message was an approval reply already handled out-of-band: do NOT
+      // steer it into the session (it would echo as a user turn) and return
+      // immediately so the monitor keeps pumping subsequent messages.
+      return { text: '' }
+    }
     try {
       const agent = await this.ensureAgent()
       const baseline = agent.session.seq
-      agent.followup(createUserMessage({
+      // Steer (插话) instead of followup: while the agent is mid-turn on the
+      // web, the WeChat message is consumed at the next step boundary rather
+      // than queued behind the whole running turn. When idle, steering opens
+      // its own turn exactly like a followup.
+      agent.steer(createUserMessage({
         content: [{ type: 'text', text: request.text }],
-        source: { kind: 'user' },
+        source: { kind: 'user', via: WEIXIN_MESSAGE_VIA },
       }))
       await this.awaitIdle(agent)
       const text = extractLatestAssistantText(agent.session.events, baseline)
@@ -193,26 +262,28 @@ export class WeixinBridge implements WeixinAgent {
     }
   }
 
-  /** Eagerly create the shared agent (best-effort) so scheduled tasks can fire even before the first WeChat message. */
+  /** Eagerly create the bound agent (best-effort) so scheduled tasks can fire even before the first WeChat message. */
   start(): void {
     void this.ensureAgent().catch((error) => {
       console.error('[dsh-weixin] eager agent creation failed:', error instanceof Error ? error.message : String(error))
     })
   }
 
-  /** Drive the shared agent with a scheduled-task prompt, serialized so tasks never interleave. */
+  /** Drive the bound agent with a scheduled-task prompt, serialized so tasks never interleave. */
   async runPrompt(prompt: string): Promise<{ ok: boolean; summary: string }> {
     const run = this.taskChain.then(() => this.doRunPrompt(prompt))
     this.taskChain = run.catch(() => {})
     return run
   }
 
+  private taskChain: Promise<unknown> = Promise.resolve()
+
   private async doRunPrompt(prompt: string): Promise<{ ok: boolean; summary: string }> {
     const agent = await this.ensureAgent()
     const baseline = agent.session.seq
     agent.followup(createUserMessage({
       content: [{ type: 'text', text: prompt }],
-      source: { kind: 'user' },
+      source: { kind: 'user', via: WEIXIN_TASK_VIA },
     }))
     await this.awaitIdle(agent)
     return extractTurnOutcome(agent.session.events, baseline)
@@ -227,12 +298,36 @@ export class WeixinBridge implements WeixinAgent {
     ])
   }
 
-  /** Dispose the shared agent on plugin unload. */
-  async dispose(): Promise<void> {
-    if (this.handle !== undefined) {
-      await this.handle.dispose()
-      this.handle = undefined
-    }
+  /**
+   * Drop the owned handle so the NEXT ensureAgent re-resolves the bound
+   * session (used after a binding switch: the old handle is only disposed if
+   * it is still this bridge's own creation and no longer live).
+   */
+  async rebind(): Promise<void> {
+    const oldHandle = this.handle
+    this.handle = undefined
     this.pending = undefined
+    if (oldHandle !== undefined) {
+      const stillLive = this.ctx.agents.get(oldHandle.agent.id)
+      // Only dispose when we are still the sole owner (the live registry
+      // entry is exactly our agent). If the web took it over, leave it live.
+      if (stillLive === oldHandle.agent) {
+        try {
+          await oldHandle.dispose()
+        } catch (error) {
+          console.error('[dsh-weixin] rebind dispose failed:', error instanceof Error ? error.message : String(error))
+        }
+      }
+    }
+  }
+
+  /** Dispose the owned agent on plugin unload. */
+  async dispose(): Promise<void> {
+    const handle = this.handle
+    this.handle = undefined
+    this.pending = undefined
+    if (handle !== undefined) {
+      await handle.dispose().catch(() => {})
+    }
   }
 }

@@ -84,4 +84,21 @@ export class WeixinApi {
     })
     await readJson<{ ok: boolean }>(response)
   }
+
+  /** The session id WeChat currently binds to. */
+  async binding(): Promise<string> {
+    const response = await fetch(WEIXIN_API.binding)
+    const body = await readJson<{ sessionId: string }>(response)
+    return body.sessionId
+  }
+
+  /** Bind WeChat to a session id (1:1 sync). */
+  async setBinding(sessionId: string): Promise<void> {
+    const response = await fetch(WEIXIN_API.binding, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId }),
+    })
+    await readJson<{ ok: boolean }>(response)
+  }
 }

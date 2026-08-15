@@ -4,6 +4,7 @@ export const WEIXIN_API = {
   connect: '/api/dsh-weixin/connect',
   disconnect: '/api/dsh-weixin/disconnect',
   tasks: '/api/dsh-weixin/tasks',
+  binding: '/api/dsh-weixin/binding',
 } as const
 
 /** Connection state of the WeChat bridge. */
