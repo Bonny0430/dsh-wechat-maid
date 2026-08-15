@@ -70,7 +70,7 @@ shell.overlay 槽位  <-- 轮询 800ms -- pet-maid client（浏览器）
 ## 安装
 
 ```sh
-git clone https://github.com/skylar-fei/dsh-wechat-maid.git
+git clone https://github.com/Bonny0430/dsh-wechat-maid.git
 cd dsh-wechat-maid
 pnpm install && pnpm -r build
 dsh plugin --profile web add link:$(pwd)/packages/dsh-pet-maid
