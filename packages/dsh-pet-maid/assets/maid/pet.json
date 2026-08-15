@@ -1,0 +1,22 @@
+{
+  "id": "maid",
+  "displayName": "牢梁",
+  "description": "一只可爱的 deepseek 娘桌宠，来自 DeepSeek 的陪伴小伙伴。",
+  "spritesheetPath": "spritesheet.png",
+  "frames": [
+    6,
+    4,
+    4,
+    6,
+    4,
+    4,
+    6,
+    4,
+    6,
+    6,
+    6,
+    4,
+    6,
+    4
+  ]
+}
