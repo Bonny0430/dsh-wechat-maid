@@ -245,7 +245,6 @@ export class WeixinBridge implements WeixinAgent {
     }
     try {
       const agent = await this.ensureAgent()
-      const baseline = agent.session.seq
       // Steer (插话) instead of followup: while the agent is mid-turn on the
       // web, the WeChat message is consumed at the next step boundary rather
       // than queued behind the whole running turn. When idle, steering opens
@@ -254,9 +253,15 @@ export class WeixinBridge implements WeixinAgent {
         content: [{ type: 'text', text: request.text }],
         source: { kind: 'user', via: WEIXIN_MESSAGE_VIA },
       }))
-      await this.awaitIdle(agent)
-      const text = extractLatestAssistantText(agent.session.events, baseline)
-      return { text: text === '' ? '(没有文本回复)' : text }
+      // Do NOT awaitIdle here. The SDK monitor dispatches inbound messages
+      // SERIALLY (processOneMessage awaits agent.chat()), so blocking on the
+      // agent's full turn would stall every later WeChat message — including
+      // an approval reply the user sends while the agent is mid-tool-call
+      // waiting for that very approval. That stall is what made the approval
+      // flow deadlock despite the weixin/inbound consumer: the reply never
+      // even reached chat(). Return immediately and let the reply mirror
+      // deliver the agent's final answer back to WeChat.
+      return { text: '' }
     } catch (error) {
       return { text: '处理消息失败：' + (error instanceof Error ? error.message : String(error)) }
     }

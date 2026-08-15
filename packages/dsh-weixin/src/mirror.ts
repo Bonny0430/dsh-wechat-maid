@@ -8,12 +8,13 @@
  * - The agent's final reply of each completed turn is pushed once, at
  *   turn/end. Intermediate tool chatter is never pushed.
  *
- * Echo avoidance: turns initiated FROM WeChat (user message source carries
- * via='weixin') are not mirrored - the SDK's chat() already returned the
- * reply to WeChat directly, and the user already sees their own message
- * there, so mirroring would duplicate it. Turns initiated by scheduled
- * tasks (via='weixin-task') are also skipped - those tasks call weixin_send
- * themselves to report.
+ * Echo avoidance: the user's OWN WeChat messages are never pushed back
+ * (the user already sees them on their phone). Their final replies ARE
+ * mirrored, because the bridge's chat() now returns immediately (it must
+ * not block the SDK's serial monitor) and the reply mirror is the only
+ * channel that carries the answer back to WeChat. Turns initiated by
+ * scheduled tasks (via='weixin-task') are skipped entirely - those tasks
+ * call weixin_send themselves to report.
  *
  * System-injected user messages are never mirrored: the harness injects
  * AGENTS.md instructions, the system-prompt snapshot, the skill catalog,
@@ -33,13 +34,6 @@ function textOf(content: readonly { type: string; text?: string }[]): string {
   return content.filter((block) => block.type === 'text').map((block) => block.text ?? '').join('')
 }
 
-/** Whether a user message's source marks it as WeChat-initiated. */
-function isWeixinInitiated(event: SessionEvent): boolean {
-  if (event.type !== 'user/message') return false
-  const source = event.data.source as { via?: string } | undefined
-  return source?.via === WEIXIN_MESSAGE_VIA || source?.via === WEIXIN_TASK_VIA
-}
-
 /**
  * Whether a user message is a real human prompt. The harness also injects
  * synthetic user messages (AGENTS.md instructions, system-prompt snapshots,
@@ -55,8 +49,18 @@ function isRealUserInput(event: SessionEvent): boolean {
 
 /** One turn's mirror state. */
 export interface TurnState {
-  /** Whether any WeChat-initiated user message opened this turn. */
+  /**
+   * Whether a WeChat user message (via='weixin') opened this turn. The
+   * bridge no longer returns a reply text to the SDK (it must not block the
+   * serial monitor), so the final reply of such a turn IS mirrored back to
+   * WeChat - but the user's own message is not echoed.
+   */
   weixinInitiated: boolean
+  /**
+   * Whether a scheduled-task prompt (via='weixin-task') opened this turn.
+   * Task turns report through weixin_send themselves; never mirror them.
+   */
+  taskInitiated: boolean
   /** Last non-empty assistant text seen in this turn. */
   lastText: string
   /** Whether at least one non-empty assistant message was seen. */
@@ -65,7 +69,7 @@ export interface TurnState {
 
 /** Fresh turn state. */
 export function freshTurnState(): TurnState {
-  return { weixinInitiated: false, lastText: '', hasReply: false }
+  return { weixinInitiated: false, taskInitiated: false, lastText: '', hasReply: false }
 }
 
 /** The turn number of the most recently opened turn. */
@@ -103,8 +107,13 @@ export function foldMirrorEvent(states: Map<number, TurnState>, event: SessionEv
       if (turn === undefined) return undefined
       const state = states.get(turn)
       if (state === undefined) return undefined
-      if (isWeixinInitiated(event)) {
+      const source = event.data.source as { via?: string } | undefined
+      if (source?.via === WEIXIN_MESSAGE_VIA) {
         state.weixinInitiated = true
+        return undefined
+      }
+      if (source?.via === WEIXIN_TASK_VIA) {
+        state.taskInitiated = true
         return undefined
       }
       // System-injected context (AGENTS.md, compaction checkpoints, skill
@@ -129,7 +138,7 @@ export function foldMirrorEvent(states: Map<number, TurnState>, event: SessionEv
       const state = states.get(event.data.turn)
       states.delete(event.data.turn)
       if (state === undefined) return undefined
-      if (state.weixinInitiated) return undefined
+      if (state.taskInitiated) return undefined
       if (!state.hasReply) return undefined
       if (event.data.reason.kind !== 'completed') return undefined
       return state.lastText === '' ? undefined : { kind: 'assistant', text: state.lastText }

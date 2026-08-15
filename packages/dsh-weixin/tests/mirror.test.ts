@@ -61,12 +61,12 @@ describe('foldMirrorEvent', () => {
     expect(states.size).toBe(0)
   })
 
-  it('does not mirror a WeChat-initiated turn (chat() already replied)', () => {
+  it('does not echo a WeChat user message but mirrors the final reply (chat() no longer returns it)', () => {
     const states = new Map<number, TurnState>()
     foldMirrorEvent(states, turnStart(1))
     expect(foldMirrorEvent(states, userMessage(1, 'weixin'))).toBeUndefined()
     expect(foldMirrorEvent(states, assistantMessage(1, 'reply to wechat'))).toBeUndefined()
-    expect(foldMirrorEvent(states, turnEnd(1, { kind: 'completed' }))).toBeUndefined()
+    expect(foldMirrorEvent(states, turnEnd(1, { kind: 'completed' }))).toEqual({ kind: 'assistant', text: 'reply to wechat' })
   })
 
   it('does not mirror a scheduled-task turn (task reports via weixin_send itself)', () => {
@@ -122,12 +122,12 @@ describe('foldMirrorEvent', () => {
     expect(foldMirrorEvent(states, assistantMessage(1, 'web reply'))).toBeUndefined()
     expect(foldMirrorEvent(states, assistantMessage(2, 'wechat reply'))).toBeUndefined()
     expect(foldMirrorEvent(states, turnEnd(1, { kind: 'completed' }))).toEqual({ kind: 'assistant', text: 'web reply' })
-    expect(foldMirrorEvent(states, turnEnd(2, { kind: 'completed' }))).toBeUndefined()
+    expect(foldMirrorEvent(states, turnEnd(2, { kind: 'completed' }))).toEqual({ kind: 'assistant', text: 'wechat reply' })
   })
 })
 
 describe('freshTurnState', () => {
   it('starts clean', () => {
-    expect(freshTurnState()).toEqual({ weixinInitiated: false, lastText: '', hasReply: false })
+    expect(freshTurnState()).toEqual({ weixinInitiated: false, taskInitiated: false, lastText: '', hasReply: false })
   })
 })

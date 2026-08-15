@@ -39,7 +39,6 @@ function grab(name) {
 
 const code = [
   'textOf',
-  'isWeixinInitiated',
   'isRealUserInput',
   'freshTurnState',
   'latestTurnOf',
@@ -99,13 +98,20 @@ check('real user after compact mirrors', foldMirrorEvent(s, userMsg(1, '继续',
 foldMirrorEvent(s, assMsg(1, '好的'))
 check('reply after compact still mirrors', foldMirrorEvent(s, turnEnd(1)), { kind: 'assistant', text: '好的' })
 
-// 7. WeChat-initiated still skipped.
+// 7. WeChat-initiated: user msg not echoed, but final reply IS mirrored
+// (chat() returns immediately now; the mirror carries the answer back).
 s = new Map()
 foldMirrorEvent(s, turnStart(1))
-check('weixin msg skipped', foldMirrorEvent(s, userMsg(1, 'hi', { kind: 'user', via: 'weixin' })), undefined)
+check('weixin msg not echoed', foldMirrorEvent(s, userMsg(1, 'hi', { kind: 'user', via: 'weixin' })), undefined)
+foldMirrorEvent(s, assMsg(1, 'wechat reply'))
+check('weixin turn reply mirrored', foldMirrorEvent(s, turnEnd(1)), { kind: 'assistant', text: 'wechat reply' })
+
+// 8. Scheduled-task turn fully skipped (task reports via weixin_send itself).
 s = new Map()
 foldMirrorEvent(s, turnStart(1))
 check('weixin-task msg skipped', foldMirrorEvent(s, userMsg(1, 'task', { kind: 'user', via: 'weixin-task' })), undefined)
+foldMirrorEvent(s, assMsg(1, 'task result'))
+check('weixin-task reply skipped', foldMirrorEvent(s, turnEnd(1)), undefined)
 
 console.log('--- ' + pass + ' passed, ' + fail + ' failed')
 process.exit(fail ? 1 : 0)
